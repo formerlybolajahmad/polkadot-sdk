@@ -101,11 +101,9 @@ impl<Block: BlockT> WarpSyncProof<Block> {
 			return Err(Error::InvalidRequest("Start block is not finalized".to_string()));
 		}
 
-		let canon_hash = blockchain.hash(begin_number)?.expect(
-			"begin number is lower than finalized number; \
-			 all blocks below finalized number must have been imported; \
-			 qed.",
-		);
+		// After warp sync, headers imported from warp proofs sit inside the block gap without a
+		// canonical number to hash mapping until gap sync reaches them.
+		let canon_hash = blockchain.hash(begin_number)?.ok_or(Error::MissingData)?;
 
 		if canon_hash != begin {
 			return Err(Error::InvalidRequest(
@@ -515,5 +513,59 @@ mod tests {
 
 		assert_eq!(new_set_id, current_set_id);
 		assert_eq!(new_authorities, expected_authorities);
+	}
+
+	/// A node that has just warp synced stores the warp proof headers without a canonical
+	/// number-to-hash mapping until gap sync reaches them. A peer that requests a warp proof
+	/// starting at one of those headers must get an error, not crash the node.
+	#[test]
+	fn warp_sync_proof_generate_from_warp_proof_header_in_gap() {
+		use sc_consensus::{BlockImport, BlockImportParams, ForkChoiceStrategy, StateAction};
+
+		// Build a canonical chain on a "source" node.
+		let source = TestClientBuilder::new().build();
+		for _ in 1..=30 {
+			let block = BlockBuilderBuilder::new(&source)
+				.on_parent_block(source.chain_info().best_hash)
+				.with_parent_block_number(source.chain_info().best_number)
+				.build()
+				.unwrap()
+				.build()
+				.unwrap()
+				.block;
+			futures::executor::block_on(source.import(BlockOrigin::Own, block)).unwrap();
+		}
+		let header_at = |n: u64| source.header(source.hash(n).unwrap().unwrap()).unwrap().unwrap();
+
+		// A fresh node imports the warp proof headers the same way warp sync does.
+		let builder = TestClientBuilder::new();
+		let backend = builder.backend();
+		let client = builder.build();
+		for n in [10, 20] {
+			let mut import = BlockImportParams::new(BlockOrigin::WarpSync, header_at(n));
+			import.fork_choice = Some(ForkChoiceStrategy::Custom(false));
+			futures::executor::block_on((&client).import_block(import)).unwrap();
+		}
+
+		// Then the warp sync target is imported and finalized, which opens the block gap.
+		let mut import = BlockImportParams::new(BlockOrigin::NetworkInitialSync, header_at(30));
+		import.finalized = true;
+		import.fork_choice = Some(ForkChoiceStrategy::Custom(true));
+		import.state_action = StateAction::Skip;
+		futures::executor::block_on((&client).import_block(import)).unwrap();
+
+		let info = client.info();
+		assert_eq!(info.finalized_number, 30);
+		assert!(info.block_gap.is_some());
+		let warp_header_hash = header_at(20).hash();
+		assert_eq!(client.number(warp_header_hash).unwrap(), Some(20));
+		assert_eq!(client.hash(20).unwrap(), None);
+
+		let result = WarpSyncProof::generate(
+			&*backend,
+			warp_header_hash,
+			&AuthoritySetChanges::from(vec![(0, 10), (1, 20)]),
+		);
+		assert!(result.is_err());
 	}
 }

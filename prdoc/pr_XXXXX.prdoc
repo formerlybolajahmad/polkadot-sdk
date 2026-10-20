@@ -1,0 +1,15 @@
+title: "grandpa: don't panic when a warp proof starts at a block inside the block gap"
+doc:
+  - audience: Node Operator
+    description: |
+      Fixes a panic in GRANDPA warp-proof generation (#13260). After warp sync, the headers taken
+      from warp proofs are stored in the database, but they get no canonical number-to-hash
+      mapping until gap sync reaches their height. If a peer requested a warp proof starting at
+      one of those headers, `WarpSyncProof::generate` hit an `expect` and the node exited. Any
+      peer could trigger this while the node was still downloading block history after warp
+      sync, including ordinary peers asking for the next chunk of a multi-part warp proof.
+
+      The node now answers such a request with an error and keeps running.
+crates:
+  - name: sc-consensus-grandpa
+    bump: patch
